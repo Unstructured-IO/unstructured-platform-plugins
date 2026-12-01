@@ -410,7 +410,13 @@ def _wrap_in_fastapi(
                     file_data=request_dict.get("file_data", None),
                 )
         except HTTPException as exc:
-            logger.error(f"HTTPException (status_code={exc.status_code}) at {_raised_at(exc)}")
+            if precheck:
+                logger.error(
+                    f"HTTPException: {_safe_str(exc.detail)} (status_code={exc.status_code})",
+                    exc_info=True,
+                )
+            else:
+                logger.error(f"HTTPException (status_code={exc.status_code}) at {_raised_at(exc)}")
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,
@@ -423,10 +429,17 @@ def _wrap_in_fastapi(
                 file_data=request_dict.get("file_data", None),
             )
         except UnstructuredIngestError as exc:
-            logger.error(
-                f"{type(exc).__name__} (status_code={_error_attr(exc, 'status_code')}) "
-                f"at {_raised_at(exc)}"
-            )
+            if precheck:
+                logger.error(
+                    f"UnstructuredIngestError: {_safe_str(exc)} "
+                    f"(status_code={_error_attr(exc, 'status_code')})",
+                    exc_info=True,
+                )
+            else:
+                logger.error(
+                    f"{type(exc).__name__} (status_code={_error_attr(exc, 'status_code')}) "
+                    f"at {_raised_at(exc)}"
+                )
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,

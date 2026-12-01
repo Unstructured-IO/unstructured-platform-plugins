@@ -128,3 +128,15 @@ def test_streaming_ingest_error_keeps_its_own_declaration():
 
     assert body["status_code_text"] == f"[UnstructuredIngestError] provider said: {SENTINEL}"
     assert body["plugin_error"] is None
+
+
+@pytest.mark.parametrize("fn", [raises_ingest_error, raises_http_exception])
+def test_precheck_log_keeps_the_settings_error_message(fn, caplog):
+    """Precheck reads the plugin's own settings, never a document: its message stays in the log."""
+    client = TestClient(
+        wrap_in_fastapi(func=raises_generic, precheck_func=fn, plugin_id="mock_plugin")
+    )
+    with caplog.at_level(logging.DEBUG, logger="uvicorn.error"):
+        client.get("/precheck")
+
+    assert SENTINEL in caplog.text
