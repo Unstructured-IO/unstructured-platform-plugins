@@ -46,6 +46,12 @@ def raises_ingest_error():
     raise UnstructuredIngestError(f"provider said: {SENTINEL}")
 
 
+async def async_gen_raises_ingest_error():
+    if False:  # pragma: no cover - makes this an async generator that fails on first iteration
+        yield None
+    raise UnstructuredIngestError(f"provider said: {SENTINEL}")
+
+
 def raises_http_exception():
     raise HTTPException(status_code=422, detail=f"bad request: {SENTINEL}")
 
@@ -67,13 +73,20 @@ def test_arbitrary_exception_text_stays_off_the_wire(fn):
     # A canonical error_type is what lets the controller publish this text instead of
     # replacing it with "reason unknown".
     assert body["plugin_error"]["error_type"] in CANONICAL_ERROR_TYPES
-    assert body["plugin_error"]["error_reason"]
+    assert body["plugin_error"]["error_reason"] == "plugin_invocation_failed"
     # No audience declared: the status code must not decide whose fault it is.
     assert body["plugin_error"]["audience"] is None
 
 
 @pytest.mark.parametrize(
-    "fn", [raises_generic, async_gen_raises_mid_stream, raises_ingest_error, raises_http_exception]
+    "fn",
+    [
+        raises_generic,
+        async_gen_raises_mid_stream,
+        raises_ingest_error,
+        async_gen_raises_ingest_error,
+        raises_http_exception,
+    ],
 )
 def test_failure_log_carries_no_exception_text_or_traceback(fn, caplog):
     with caplog.at_level(logging.DEBUG):
@@ -87,22 +100,31 @@ def test_failure_log_carries_no_exception_text_or_traceback(fn, caplog):
     assert SENTINEL not in caplog.text
 
 
-def test_log_and_wire_share_the_reference_id():
-    import logging as _logging
-
-    records: list[_logging.LogRecord] = []
-
-    class _Capture(_logging.Handler):
-        def emit(self, record):
-            records.append(record)
-
-    logger = _logging.getLogger("uvicorn.error")
-    handler = _Capture(level=_logging.DEBUG)
-    logger.addHandler(handler)
-    try:
+def test_log_and_wire_share_the_reference_id(caplog):
+    with caplog.at_level(logging.DEBUG, logger="uvicorn.error"):
         body = _invoke(raises_generic)
-    finally:
-        logger.removeHandler(handler)
 
     ref = re.search(r"ref ([0-9a-f]{12})", body["status_code_text"]).group(1)
-    assert any(ref in r.getMessage() and "DocumentError" in r.getMessage() for r in records)
+    assert any(ref in r.getMessage() and "DocumentError" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "fn", [raises_generic, async_gen_raises_mid_stream, raises_ingest_error, raises_http_exception]
+)
+def test_failure_log_names_the_raising_frame(fn, caplog):
+    with caplog.at_level(logging.DEBUG, logger="uvicorn.error"):
+        _invoke(fn)
+
+    assert any(
+        "test_content_free_failures.py:" in r.getMessage()
+        and f" in {fn.__name__}" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_streaming_ingest_error_keeps_its_own_declaration():
+    """The plugin-authored text goes out with the plugin's own declaration, not the fallback."""
+    body = _invoke(async_gen_raises_ingest_error)
+
+    assert body["status_code_text"] == f"[UnstructuredIngestError] provider said: {SENTINEL}"
+    assert body["plugin_error"] is None

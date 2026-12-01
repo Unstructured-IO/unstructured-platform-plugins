@@ -4,6 +4,7 @@ import inspect
 import json
 import logging
 import re
+import traceback
 import uuid
 from typing import Any, Callable, Optional, Union, get_origin
 
@@ -128,6 +129,15 @@ def _content_free_failure(error: BaseException) -> tuple[str, PluginErrorMetadat
         error_reason="plugin_invocation_failed",
         retryable=status_code >= 500,
     )
+
+
+def _raised_at(error: BaseException) -> str:
+    """Innermost frame of the traceback (file, line, function), never the message."""
+    frames = traceback.extract_tb(error.__traceback__)
+    if not frames:
+        return "unknown"
+    frame = frames[-1]
+    return f"{frame.filename}:{frame.lineno} in {frame.name}"
 
 
 def failure_category_of(error: BaseException) -> Optional[str]:
@@ -357,11 +367,22 @@ def _wrap_in_fastapi(
                                     + "\n"
                                 )
                         except Exception as e:
-                            status_code_text, plugin_error = _content_free_failure(e)
-                            logger.error(f"Failure streaming response: {status_code_text}")
                             if isinstance(e, UnstructuredIngestError):
-                                # Same plugin-authored text the non-streaming branch publishes.
+                                # Same plugin-authored text and declaration the non-streaming
+                                # branch publishes; the generic fallback must not be attached to it.
                                 status_code_text = f"[{type(e).__name__}] {_safe_str(e)}"
+                                plugin_error = plugin_error_of(e)
+                                logger.error(
+                                    f"Failure streaming response: {type(e).__name__} "
+                                    f"at {_raised_at(e)}"
+                                )
+                            else:
+                                status_code_text, fallback = _content_free_failure(e)
+                                plugin_error = plugin_error_of(e) or fallback
+                                logger.error(
+                                    f"Failure streaming response: {status_code_text} "
+                                    f"at {_raised_at(e)}"
+                                )
                             yield (
                                 InvokeResponse(
                                     usage=usage,
@@ -372,7 +393,7 @@ def _wrap_in_fastapi(
                                     status_code=status_code_of(e),
                                     status_code_text=status_code_text,
                                     failure_category=failure_category_of(e),
-                                    plugin_error=plugin_error_of(e) or plugin_error,
+                                    plugin_error=plugin_error,
                                 ).model_dump_json()
                                 + "\n"
                             )
@@ -389,7 +410,7 @@ def _wrap_in_fastapi(
                     file_data=request_dict.get("file_data", None),
                 )
         except HTTPException as exc:
-            logger.error(f"HTTPException (status_code={exc.status_code})")
+            logger.error(f"HTTPException (status_code={exc.status_code}) at {_raised_at(exc)}")
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,
@@ -402,7 +423,10 @@ def _wrap_in_fastapi(
                 file_data=request_dict.get("file_data", None),
             )
         except UnstructuredIngestError as exc:
-            logger.error(f"{type(exc).__name__} (status_code={_error_attr(exc, 'status_code')})")
+            logger.error(
+                f"{type(exc).__name__} (status_code={_error_attr(exc, 'status_code')}) "
+                f"at {_raised_at(exc)}"
+            )
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,
@@ -422,7 +446,9 @@ def _wrap_in_fastapi(
                 logger.error(f"failed to invoke plugin: {_safe_str(invoke_error)}", exc_info=True)
             else:
                 status_code_text, plugin_error = _content_free_failure(invoke_error)
-                logger.error(f"failed to invoke plugin: {status_code_text}")
+                logger.error(
+                    f"failed to invoke plugin: {status_code_text} at {_raised_at(invoke_error)}"
+                )
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,

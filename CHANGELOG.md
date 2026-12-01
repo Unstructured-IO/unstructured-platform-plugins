@@ -6,9 +6,9 @@
   document (a parser quoting the bytes it rejected, a pydantic `ValidationError` echoing
   `input_value`). The wire text is now `[Class] plugin invocation failed (ref <12 hex>)`, declared
   with `plugin_error.error_type = "internal"` and `error_reason = "plugin_invocation_failed"` (no
-  audience), and the log line carries the same text with no message and no traceback. The
+  audience), and the log line carries the same text plus the file, line and function that raised it, with no message and no traceback. The
   `HTTPException` and `UnstructuredIngestError` branches keep their plugin-authored wire text but
-  their log lines now carry only the class and status code. The precheck route is unchanged: it
+  their log lines now carry only the class, status code and raising frame. A streaming `UnstructuredIngestError` keeps its own `plugin_error` (none for a base error) rather than the generic declaration. The precheck route is unchanged: it
   reads the plugin's settings, not a document, and its message is what the user sees. Consumers that
   matched on the old `[Class] <message>` text for a generic invoke failure must read
   `plugin_error` instead.
