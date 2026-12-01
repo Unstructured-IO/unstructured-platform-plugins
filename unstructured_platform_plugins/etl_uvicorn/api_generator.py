@@ -4,6 +4,7 @@ import inspect
 import json
 import logging
 import re
+import uuid
 from typing import Any, Callable, Optional, Union, get_origin
 
 from fastapi import FastAPI, HTTPException, status
@@ -104,6 +105,29 @@ def _safe_str(value: object) -> str:
         return str(value)
     except Exception:
         return "<unrenderable error>"
+
+
+def _content_free_failure(error: BaseException) -> tuple[str, PluginErrorMetadata]:
+    """The wire text and declaration for an exception whose message is not ours to publish.
+
+    An arbitrary exception can carry the customer's document (a parser quoting the bytes it
+    choked on, a pydantic ``ValidationError`` echoing ``input_value``), and both
+    ``status_code_text`` and the pod log leave the plugin's trust boundary. Only the class
+    name, a reason code and a reference id go out; the same reference is on the log line so a
+    failure can still be joined to its record.
+
+    ``error_type`` has to be a member of the canonical taxonomy: a consumer reads that as the
+    plugin having sanitized the text and publishes it, otherwise it withholds it. No audience
+    is declared, so the status code still does not decide whose fault this is.
+    """
+    ref = uuid.uuid4().hex[:12]
+    status_code = status_code_of(error)
+    text = f"[{type(error).__name__}] plugin invocation failed (ref {ref})"
+    return text, PluginErrorMetadata(
+        error_type="internal",
+        error_reason="plugin_invocation_failed",
+        retryable=status_code >= 500,
+    )
 
 
 def failure_category_of(error: BaseException) -> Optional[str]:
@@ -292,7 +316,9 @@ def _wrap_in_fastapi(
 
     ResponseType = StreamingResponse if inspect.isasyncgenfunction(func) else InvokeResponse
 
-    async def wrap_fn(func: Callable, kwargs: Optional[dict[str, Any]] = None) -> ResponseType:
+    async def wrap_fn(
+        func: Callable, kwargs: Optional[dict[str, Any]] = None, *, precheck: bool = False
+    ) -> ResponseType:
         usage: list[UsageData] = []
         filedata_meta = FileDataMeta()
         message_channels = MessageChannels()
@@ -331,9 +357,11 @@ def _wrap_in_fastapi(
                                     + "\n"
                                 )
                         except Exception as e:
-                            logger.error(
-                                f"Failure streaming response: {_safe_str(e)}", exc_info=True
-                            )
+                            status_code_text, plugin_error = _content_free_failure(e)
+                            logger.error(f"Failure streaming response: {status_code_text}")
+                            if isinstance(e, UnstructuredIngestError):
+                                # Same plugin-authored text the non-streaming branch publishes.
+                                status_code_text = f"[{type(e).__name__}] {_safe_str(e)}"
                             yield (
                                 InvokeResponse(
                                     usage=usage,
@@ -342,9 +370,9 @@ def _wrap_in_fastapi(
                                         filedata_meta.model_dump()
                                     ),
                                     status_code=status_code_of(e),
-                                    status_code_text=f"[{type(e).__name__}] {_safe_str(e)}",
+                                    status_code_text=status_code_text,
                                     failure_category=failure_category_of(e),
-                                    plugin_error=plugin_error_of(e),
+                                    plugin_error=plugin_error_of(e) or plugin_error,
                                 ).model_dump_json()
                                 + "\n"
                             )
@@ -361,10 +389,7 @@ def _wrap_in_fastapi(
                     file_data=request_dict.get("file_data", None),
                 )
         except HTTPException as exc:
-            logger.error(
-                f"HTTPException: {_safe_str(exc.detail)} (status_code={exc.status_code})",
-                exc_info=True,
-            )
+            logger.error(f"HTTPException (status_code={exc.status_code})")
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,
@@ -377,11 +402,7 @@ def _wrap_in_fastapi(
                 file_data=request_dict.get("file_data", None),
             )
         except UnstructuredIngestError as exc:
-            logger.error(
-                f"UnstructuredIngestError: {_safe_str(exc)} "
-                f"(status_code={_error_attr(exc, 'status_code')})",
-                exc_info=True,
-            )
+            logger.error(f"{type(exc).__name__} (status_code={_error_attr(exc, 'status_code')})")
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,
@@ -393,14 +414,23 @@ def _wrap_in_fastapi(
                 file_data=request_dict.get("file_data", None),
             )
         except Exception as invoke_error:
-            logger.error(f"failed to invoke plugin: {_safe_str(invoke_error)}", exc_info=True)
+            if precheck:
+                # Precheck reads the plugin's own settings, never a document, and its message is
+                # the text the user is shown for a failed connection check.
+                status_code_text = f"[{type(invoke_error).__name__}] {_safe_str(invoke_error)}"
+                plugin_error = None
+                logger.error(f"failed to invoke plugin: {_safe_str(invoke_error)}", exc_info=True)
+            else:
+                status_code_text, plugin_error = _content_free_failure(invoke_error)
+                logger.error(f"failed to invoke plugin: {status_code_text}")
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,
                 filedata_meta=filedata_meta_model.model_validate(filedata_meta.model_dump()),
                 status_code=status_code_of(invoke_error),
-                status_code_text=f"[{type(invoke_error).__name__}] {_safe_str(invoke_error)}",
+                status_code_text=status_code_text,
                 failure_category=failure_category_of(invoke_error),
+                plugin_error=plugin_error,
                 file_data=request_dict.get("file_data", None),
             )
 
@@ -478,7 +508,7 @@ def _wrap_in_fastapi(
     @fastapi_app.get("/precheck")
     async def run_precheck() -> InvokePrecheckResponse:
         if precheck_func:
-            fn_response = await wrap_fn(func=precheck_func)
+            fn_response = await wrap_fn(func=precheck_func, precheck=True)
             return InvokePrecheckResponse(
                 status_code=fn_response.status_code,
                 status_code_text=fn_response.status_code_text,

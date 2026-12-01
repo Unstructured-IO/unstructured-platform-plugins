@@ -1,0 +1,108 @@
+"""Customer document text in an exception must not reach the wire or the pod log."""
+
+import json
+import logging
+import re
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from unstructured_ingest.error import UnstructuredIngestError
+
+from unstructured_platform_plugins.etl_uvicorn.api_generator import wrap_in_fastapi
+
+SENTINEL = "SENTINEL-FIE571-DOC"
+FILE_DATA = {
+    "identifier": "id",
+    "connector_type": "CON",
+    "source_identifiers": {"filename": "n", "fullpath": "n"},
+}
+CANONICAL_ERROR_TYPES = {
+    "timeout",
+    "transport",
+    "dependency",
+    "contract",
+    "stale",
+    "configuration",
+    "internal",
+}
+
+
+class DocumentError(Exception):
+    pass
+
+
+def raises_generic():
+    raise DocumentError(f"cannot parse: {SENTINEL}")
+
+
+async def async_gen_raises_mid_stream():
+    if False:  # pragma: no cover - makes this an async generator that fails on first iteration
+        yield None
+    raise DocumentError(f"cannot parse: {SENTINEL}")
+
+
+def raises_ingest_error():
+    raise UnstructuredIngestError(f"provider said: {SENTINEL}")
+
+
+def raises_http_exception():
+    raise HTTPException(status_code=422, detail=f"bad request: {SENTINEL}")
+
+
+def _invoke(fn) -> dict:
+    client = TestClient(wrap_in_fastapi(func=fn, plugin_id="mock_plugin"))
+    resp = client.post("/invoke", json={"file_data": FILE_DATA})
+    last_line = resp.content.decode().strip().split("\n")[-1]
+    return json.loads(last_line)
+
+
+@pytest.mark.parametrize("fn", [raises_generic, async_gen_raises_mid_stream])
+def test_arbitrary_exception_text_stays_off_the_wire(fn):
+    body = _invoke(fn)
+
+    assert SENTINEL not in json.dumps(body)
+    assert "DocumentError" in body["status_code_text"]
+    assert re.search(r"ref [0-9a-f]{12}", body["status_code_text"])
+    # A canonical error_type is what lets the controller publish this text instead of
+    # replacing it with "reason unknown".
+    assert body["plugin_error"]["error_type"] in CANONICAL_ERROR_TYPES
+    assert body["plugin_error"]["error_reason"]
+    # No audience declared: the status code must not decide whose fault it is.
+    assert body["plugin_error"]["audience"] is None
+
+
+@pytest.mark.parametrize(
+    "fn", [raises_generic, async_gen_raises_mid_stream, raises_ingest_error, raises_http_exception]
+)
+def test_failure_log_carries_no_exception_text_or_traceback(fn, caplog):
+    with caplog.at_level(logging.DEBUG):
+        body = _invoke(fn)
+
+    assert body["status_code"] >= 400
+    for record in caplog.records:
+        assert SENTINEL not in record.getMessage()
+        assert record.exc_info is None
+        assert record.exc_text is None
+    assert SENTINEL not in caplog.text
+
+
+def test_log_and_wire_share_the_reference_id():
+    import logging as _logging
+
+    records: list[_logging.LogRecord] = []
+
+    class _Capture(_logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = _logging.getLogger("uvicorn.error")
+    handler = _Capture(level=_logging.DEBUG)
+    logger.addHandler(handler)
+    try:
+        body = _invoke(raises_generic)
+    finally:
+        logger.removeHandler(handler)
+
+    ref = re.search(r"ref ([0-9a-f]{12})", body["status_code_text"]).group(1)
+    assert any(ref in r.getMessage() and "DocumentError" in r.getMessage() for r in records)

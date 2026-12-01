@@ -1,3 +1,18 @@
+## 0.1.3
+
+* **Arbitrary exception text no longer reaches `status_code_text` or the pod log.** A generic
+  exception (and any failure while streaming) set `status_code_text` to `[Class] <str(exc)>` and the
+  handlers logged `str(exc)` with a traceback at ERROR. An exception message can hold the customer's
+  document (a parser quoting the bytes it rejected, a pydantic `ValidationError` echoing
+  `input_value`). The wire text is now `[Class] plugin invocation failed (ref <12 hex>)`, declared
+  with `plugin_error.error_type = "internal"` and `error_reason = "plugin_invocation_failed"` (no
+  audience), and the log line carries the same text with no message and no traceback. The
+  `HTTPException` and `UnstructuredIngestError` branches keep their plugin-authored wire text but
+  their log lines now carry only the class and status code. The precheck route is unchanged: it
+  reads the plugin's settings, not a document, and its message is what the user sees. Consumers that
+  matched on the old `[Class] <message>` text for a generic invoke failure must read
+  `plugin_error` instead.
+
 ## 0.1.2
 
 * **Bump locked `certifi` to 2026.10.19.** The release removes the emSign ECC Root CA - G3 root after eight eMudhra intermediate CA private keys were compromised. `requests` and `httpx` trust certifi's bundle and do not check revocation, so with the older bundle they accepted certificates chaining to that root. Only the lockfile changes; the `certifi` requirement for installs is unchanged, so upgrade `certifi` in your own environment.
