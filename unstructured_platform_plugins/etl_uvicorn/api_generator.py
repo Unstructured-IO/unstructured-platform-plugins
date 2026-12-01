@@ -427,7 +427,7 @@ def _wrap_in_fastapi(
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,
-                filedata_meta=filedata_meta_model.model_validate(filedata_meta.model_dump()),
+                filedata_meta=_failure_filedata_meta(),
                 status_code=exc.status_code,
                 status_code_text=exc.detail
                 if isinstance(exc.detail, str)
@@ -450,7 +450,7 @@ def _wrap_in_fastapi(
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,
-                filedata_meta=filedata_meta_model.model_validate(filedata_meta.model_dump()),
+                filedata_meta=_failure_filedata_meta(),
                 status_code=status_code_of(exc),
                 status_code_text=_safe_str(exc),
                 failure_category=failure_category_of(exc),

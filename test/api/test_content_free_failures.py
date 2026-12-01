@@ -70,6 +70,16 @@ async def streaming_bad_filedata_record(file_data: FileData, filedata_meta: File
     yield Out(ok=True)
 
 
+def bad_record_then_http_exception(file_data: FileData, filedata_meta: FileDataMeta) -> Out:
+    filedata_meta.new_records.append(NewRecord(file_data=file_data, contents=f"text {SENTINEL}"))
+    raise HTTPException(status_code=422, detail="bad request")
+
+
+def bad_record_then_ingest_error(file_data: FileData, filedata_meta: FileDataMeta) -> Out:
+    filedata_meta.new_records.append(NewRecord(file_data=file_data, contents=f"text {SENTINEL}"))
+    raise UnstructuredIngestError("provider rejected the request")
+
+
 def raises_http_exception():
     raise HTTPException(status_code=422, detail=f"bad request: {SENTINEL}")
 
@@ -181,3 +191,18 @@ def test_response_validation_failure_stays_content_free(fn, caplog):
 
 def test_unclassified_failure_is_not_declared_retryable():
     assert _invoke(raises_generic)["plugin_error"]["retryable"] is False
+
+
+@pytest.mark.parametrize("fn", [bad_record_then_http_exception, bad_record_then_ingest_error])
+def test_declared_failure_after_a_bad_record_keeps_its_own_text(fn):
+    client = TestClient(wrap_in_fastapi(func=fn, plugin_id="mock_plugin"))
+    resp = client.post(
+        "/invoke", json={"file_data": {**FILE_DATA, "metadata": {}, "additional_metadata": {}}}
+    )
+
+    assert resp.status_code == 200
+    assert SENTINEL not in resp.text
+    assert json.loads(resp.text)["status_code_text"] in (
+        "bad request",
+        "provider rejected the request",
+    )
