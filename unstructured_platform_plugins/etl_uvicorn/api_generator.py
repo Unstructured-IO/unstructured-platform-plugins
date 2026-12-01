@@ -119,15 +119,15 @@ def _content_free_failure(error: BaseException) -> tuple[str, PluginErrorMetadat
 
     ``error_type`` has to be a member of the canonical taxonomy: a consumer reads that as the
     plugin having sanitized the text and publishes it, otherwise it withholds it. No audience
-    is declared, so the status code still does not decide whose fault this is.
+    is declared, so the status code still does not decide whose fault this is. Not retryable:
+    terminal is the safe default, and a transient condition has to declare itself.
     """
     ref = uuid.uuid4().hex[:12]
-    status_code = status_code_of(error)
     text = f"[{type(error).__name__}] plugin invocation failed (ref {ref})"
     return text, PluginErrorMetadata(
         error_type="internal",
         error_reason="plugin_invocation_failed",
-        retryable=status_code >= 500,
+        retryable=False,
     )
 
 
@@ -333,6 +333,15 @@ def _wrap_in_fastapi(
         filedata_meta = FileDataMeta()
         message_channels = MessageChannels()
         request_dict = kwargs if kwargs else {}
+
+        def _failure_filedata_meta():
+            # The failure may BE this validation (a record whose contents do not fit the declared
+            # type); revalidating it here would raise a ValidationError that echoes the record.
+            try:
+                return filedata_meta_model.model_validate(filedata_meta.model_dump())
+            except Exception:
+                return None
+
         params = inspect.signature(func).parameters
         if "usage" in params:
             request_dict["usage"] = usage
@@ -387,9 +396,7 @@ def _wrap_in_fastapi(
                                 InvokeResponse(
                                     usage=usage,
                                     message_channels=message_channels,
-                                    filedata_meta=filedata_meta_model.model_validate(
-                                        filedata_meta.model_dump()
-                                    ),
+                                    filedata_meta=_failure_filedata_meta(),
                                     status_code=status_code_of(e),
                                     status_code_text=status_code_text,
                                     failure_category=failure_category_of(e),
@@ -465,7 +472,7 @@ def _wrap_in_fastapi(
             return InvokeResponse(
                 usage=usage,
                 message_channels=message_channels,
-                filedata_meta=filedata_meta_model.model_validate(filedata_meta.model_dump()),
+                filedata_meta=_failure_filedata_meta(),
                 status_code=status_code_of(invoke_error),
                 status_code_text=status_code_text,
                 failure_category=failure_category_of(invoke_error),

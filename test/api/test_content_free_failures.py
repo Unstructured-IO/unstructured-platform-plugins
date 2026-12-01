@@ -7,9 +7,12 @@ import re
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
+from unstructured_ingest.data_types.file_data import FileData
 from unstructured_ingest.error import UnstructuredIngestError
 
 from unstructured_platform_plugins.etl_uvicorn.api_generator import wrap_in_fastapi
+from unstructured_platform_plugins.schema import FileDataMeta, NewRecord
 
 SENTINEL = "SENTINEL-FIE571-DOC"
 FILE_DATA = {
@@ -50,6 +53,21 @@ async def async_gen_raises_ingest_error():
     if False:  # pragma: no cover - makes this an async generator that fails on first iteration
         yield None
     raise UnstructuredIngestError(f"provider said: {SENTINEL}")
+
+
+class Out(BaseModel):
+    ok: bool
+
+
+def bad_filedata_record(file_data: FileData, filedata_meta: FileDataMeta) -> Out:
+    """Records a new record whose contents do not fit the declared type, so the response fails."""
+    filedata_meta.new_records.append(NewRecord(file_data=file_data, contents=f"text {SENTINEL}"))
+    return Out(ok=True)
+
+
+async def streaming_bad_filedata_record(file_data: FileData, filedata_meta: FileDataMeta):
+    filedata_meta.new_records.append(NewRecord(file_data=file_data, contents=f"text {SENTINEL}"))
+    yield Out(ok=True)
 
 
 def raises_http_exception():
@@ -140,3 +158,26 @@ def test_precheck_log_keeps_the_settings_error_message(fn, caplog):
         client.get("/precheck")
 
     assert SENTINEL in caplog.text
+
+
+@pytest.mark.parametrize("fn", [bad_filedata_record, streaming_bad_filedata_record])
+def test_response_validation_failure_stays_content_free(fn, caplog):
+    """A record that fails the response model must not re-raise a ValidationError echoing it."""
+    with caplog.at_level(logging.DEBUG):
+        client = TestClient(wrap_in_fastapi(func=fn, plugin_id="mock_plugin"))
+        resp = client.post(
+            "/invoke", json={"file_data": {**FILE_DATA, "metadata": {}, "additional_metadata": {}}}
+        )
+
+    assert resp.status_code == 200
+    body = json.loads(resp.content.decode().strip().split("\n")[-1])
+    assert SENTINEL not in resp.text
+    assert re.fullmatch(
+        r"\[ValidationError\] plugin invocation failed \(ref [0-9a-f]{12}\)",
+        body["status_code_text"],
+    )
+    assert SENTINEL not in caplog.text
+
+
+def test_unclassified_failure_is_not_declared_retryable():
+    assert _invoke(raises_generic)["plugin_error"]["retryable"] is False
