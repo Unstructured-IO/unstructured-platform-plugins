@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from unstructured_ingest.data_types.file_data import FileData
 from unstructured_ingest.error import UnstructuredIngestError
 
-from unstructured_platform_plugins.etl_uvicorn.api_generator import wrap_in_fastapi
+from unstructured_platform_plugins.etl_uvicorn.api_generator import _raised_at, wrap_in_fastapi
 from unstructured_platform_plugins.schema import FileDataMeta, NewRecord
 
 SENTINEL = "SENTINEL-FIE571-DOC"
@@ -43,6 +43,22 @@ async def async_gen_raises_mid_stream():
     if False:  # pragma: no cover - makes this an async generator that fails on first iteration
         yield None
     raise DocumentError(f"cannot parse: {SENTINEL}")
+
+
+class HostileTracebackError(Exception):
+    """A plugin exception whose ``__traceback__`` is not a traceback."""
+
+    @property
+    def __traceback__(self):
+        return "not a traceback"
+
+    @__traceback__.setter
+    def __traceback__(self, value):
+        pass
+
+
+def raises_hostile_traceback():
+    raise HostileTracebackError(f"cannot parse: {SENTINEL}")
 
 
 def raises_ingest_error():
@@ -99,11 +115,24 @@ def test_arbitrary_exception_text_stays_off_the_wire(fn):
     assert "DocumentError" in body["status_code_text"]
     assert re.search(r"ref [0-9a-f]{12}", body["status_code_text"])
     # A canonical error_type is what lets the controller publish this text instead of
-    # replacing it with "reason unknown".
+    # replacing it with "reason unknown"; an arbitrary exception is declared "internal".
+    assert body["plugin_error"]["error_type"] == "internal"
     assert body["plugin_error"]["error_type"] in CANONICAL_ERROR_TYPES
     assert body["plugin_error"]["error_reason"] == "plugin_invocation_failed"
     # No audience declared: the status code must not decide whose fault it is.
     assert body["plugin_error"]["audience"] is None
+
+
+def test_raised_at_survives_a_traceback_attribute_that_is_not_a_traceback():
+    assert _raised_at(HostileTracebackError("x")) == "unknown"
+
+
+def test_error_with_raising_traceback_attribute_keeps_the_sanitized_envelope():
+    body = _invoke(raises_hostile_traceback)
+
+    assert SENTINEL not in json.dumps(body)
+    assert "HostileTracebackError" in body["status_code_text"]
+    assert body["plugin_error"]["error_type"] == "internal"
 
 
 @pytest.mark.parametrize(

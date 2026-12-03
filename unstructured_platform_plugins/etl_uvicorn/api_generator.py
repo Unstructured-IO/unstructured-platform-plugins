@@ -133,11 +133,14 @@ def _content_free_failure(error: BaseException) -> tuple[str, PluginErrorMetadat
 
 def _raised_at(error: BaseException) -> str:
     """Innermost frame of the traceback (file, line, function), never the message."""
-    frames = traceback.extract_tb(error.__traceback__)
-    if not frames:
+    try:
+        frames = traceback.extract_tb(_error_attr(error, "__traceback__"))
+        if not frames:
+            return "unknown"
+        frame = frames[-1]
+        return f"{frame.filename}:{frame.lineno} in {frame.name}"
+    except Exception:
         return "unknown"
-    frame = frames[-1]
-    return f"{frame.filename}:{frame.lineno} in {frame.name}"
 
 
 def failure_category_of(error: BaseException) -> Optional[str]:

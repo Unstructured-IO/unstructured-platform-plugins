@@ -1,7 +1,7 @@
 ## 0.1.3
 
 * **Arbitrary exception text no longer reaches `status_code_text` or the pod log.** A generic
-  exception (and any failure while streaming) set `status_code_text` to `[Class] <str(exc)>` and the
+  exception (and any generic failure while streaming) set `status_code_text` to `[Class] <str(exc)>` and the
   handlers logged `str(exc)` with a traceback at ERROR. An exception message can hold the customer's
   document (a parser quoting the bytes it rejected, a pydantic `ValidationError` echoing
   `input_value`). The wire text is now `[Class] plugin invocation failed (ref <12 hex>)`, declared
