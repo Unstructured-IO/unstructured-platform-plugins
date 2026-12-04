@@ -1,3 +1,18 @@
+## 0.1.3
+
+* **Arbitrary exception text no longer reaches `status_code_text` or the pod log.** A generic
+  exception (and any generic failure while streaming) set `status_code_text` to `[Class] <str(exc)>` and the
+  handlers logged `str(exc)` with a traceback at ERROR. An exception message can hold the customer's
+  document (a parser quoting the bytes it rejected, a pydantic `ValidationError` echoing
+  `input_value`). The wire text is now `[Class] plugin invocation failed (ref <12 hex>)`, declared
+  with `plugin_error.error_type = "internal"` and `error_reason = "plugin_invocation_failed"` (no
+  audience, not retryable: terminal is the default and a transient condition has to declare itself), and the log line carries the same text plus the file, line and function that raised it, with no message and no traceback. The
+  non-streaming `HTTPException` and `UnstructuredIngestError` branches keep their plugin-authored wire text but
+  their log lines now carry only the class, status code and raising frame. A streaming `UnstructuredIngestError` keeps its own `plugin_error` (none for a base error) rather than the generic declaration. A response that fails its own model validation (a record whose contents do not fit the declared type) no longer re-raises the `ValidationError`, which echoed the record, out of the handler: it returns the same content-free failure. A streaming `HTTPException` is treated like any other generic failure. The precheck route is unchanged, logs included: it
+  reads the plugin's settings, not a document, and its message is what the user sees. Consumers that
+  matched on the old `[Class] <message>` text for a generic invoke failure must read
+  `plugin_error` instead.
+
 ## 0.1.2
 
 * **Bump locked `certifi` to 2026.10.19.** The release removes the emSign ECC Root CA - G3 root after eight eMudhra intermediate CA private keys were compromised. `requests` and `httpx` trust certifi's bundle and do not check revocation, so with the older bundle they accepted certificates chaining to that root. Only the lockfile changes; the `certifi` requirement for installs is unchanged, so upgrade `certifi` in your own environment.
