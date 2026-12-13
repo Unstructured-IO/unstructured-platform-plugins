@@ -96,6 +96,12 @@ def bad_record_then_ingest_error(file_data: FileData, filedata_meta: FileDataMet
     raise UnstructuredIngestError("provider rejected the request")
 
 
+async def async_gen_raises_http_exception():
+    if False:  # pragma: no cover - makes this an async generator that fails on first iteration
+        yield None
+    raise HTTPException(status_code=422, detail=f"bad request: {SENTINEL}")
+
+
 def raises_http_exception():
     raise HTTPException(status_code=422, detail=f"bad request: {SENTINEL}")
 
@@ -235,3 +241,94 @@ def test_declared_failure_after_a_bad_record_keeps_its_own_text(fn):
         "bad request",
         "provider rejected the request",
     )
+
+
+def test_streaming_http_exception_goes_through_the_generic_path(caplog):
+    """A streaming HTTPException loses its detail: the sentinel is off the wire and the log."""
+    with caplog.at_level(logging.DEBUG):
+        body = _invoke(async_gen_raises_http_exception)
+
+    assert SENTINEL not in json.dumps(body)
+    assert "HTTPException" in body["status_code_text"]
+    assert body["plugin_error"]["error_type"] == "internal"
+    assert SENTINEL not in caplog.text
+
+
+def bad_usage_then_raise(usage: list) -> Out:
+    usage.append({"name": "pages", "value": f"not an int {SENTINEL}"})
+    raise DocumentError(f"cannot parse: {SENTINEL}")
+
+
+async def streaming_bad_usage_then_raise(usage: list):
+    usage.append({"name": "pages", "value": f"not an int {SENTINEL}"})
+    yield Out(ok=True)
+
+
+def good_and_bad_usage_then_raise(usage: list) -> Out:
+    usage.append({"name": "pages", "value": 3})
+    usage.append({"name": "pages", "value": f"not an int {SENTINEL}"})
+    raise DocumentError(f"cannot parse: {SENTINEL}")
+
+
+def test_invalid_usage_does_not_turn_a_failure_into_a_raw_500():
+    client = TestClient(wrap_in_fastapi(func=bad_usage_then_raise, plugin_id="mock_plugin"))
+    resp = client.post("/invoke", json={"file_data": FILE_DATA})
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert SENTINEL not in resp.text
+    assert body["usage"] == []
+    assert body["plugin_error"]["error_type"] == "internal"
+
+
+def test_valid_usage_entries_survive_a_failure_that_also_has_an_invalid_one():
+    client = TestClient(
+        wrap_in_fastapi(func=good_and_bad_usage_then_raise, plugin_id="mock_plugin")
+    )
+    resp = client.post("/invoke", json={"file_data": FILE_DATA})
+
+    assert SENTINEL not in resp.text
+    assert resp.json()["usage"] == [{"name": "pages", "value": 3}]
+
+
+def test_invalid_usage_in_a_stream_ends_with_a_terminal_failure_record():
+    body = _invoke(streaming_bad_usage_then_raise)
+
+    assert SENTINEL not in json.dumps(body)
+    assert body["status_code"] >= 400
+    assert body["plugin_error"]["error_type"] == "internal"
+
+
+def raises_with_cause():
+    try:
+        raise KeyError(f"inner {SENTINEL}")
+    except KeyError as inner:
+        raise DocumentError(f"outer {SENTINEL}") from inner
+
+
+def test_raised_at_names_every_frame_and_the_cause_class_but_no_message():
+    try:
+        raises_with_cause()
+    except DocumentError as e:
+        located = _raised_at(e)
+
+    assert "raises_with_cause" in located
+    assert "test_raised_at_names_every_frame_and_the_cause_class_but_no_message" in located
+    assert "caused by KeyError" in located
+    assert SENTINEL not in located
+
+
+def bad_record_then_terminate(file_data: FileData, filedata_meta: FileDataMeta) -> Out:
+    filedata_meta.new_records.append(NewRecord(file_data=file_data, contents=f"text {SENTINEL}"))
+    filedata_meta.terminate_current = True
+    raise DocumentError("stop")
+
+
+def test_terminate_current_survives_dropped_records():
+    client = TestClient(wrap_in_fastapi(func=bad_record_then_terminate, plugin_id="mock_plugin"))
+    resp = client.post(
+        "/invoke", json={"file_data": {**FILE_DATA, "metadata": {}, "additional_metadata": {}}}
+    )
+
+    assert SENTINEL not in resp.text
+    assert resp.json()["filedata_meta"]["terminate_current"] is True

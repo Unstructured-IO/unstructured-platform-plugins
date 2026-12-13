@@ -132,15 +132,37 @@ def _content_free_failure(error: BaseException) -> tuple[str, PluginErrorMetadat
 
 
 def _raised_at(error: BaseException) -> str:
-    """Innermost frame of the traceback (file, line, function), never the message."""
+    """Every traceback frame (file, line, function) plus the chain of cause class names.
+
+    The innermost frame of a failure this module sanitizes is usually library code (pydantic,
+    json), so the frames above it are what point at the plugin. Never the message.
+    """
     try:
         frames = traceback.extract_tb(_error_attr(error, "__traceback__"))
         if not frames:
             return "unknown"
-        frame = frames[-1]
-        return f"{frame.filename}:{frame.lineno} in {frame.name}"
+        where = " <- ".join(f"{f.filename}:{f.lineno} in {f.name}" for f in reversed(frames))
     except Exception:
         return "unknown"
+    return f"{where}{_cause_chain(error)}"
+
+
+def _cause_chain(error: BaseException) -> str:
+    """`` caused by A <- B`` for the ``__cause__``/``__context__`` chain, class names only."""
+    names: list[str] = []
+    seen = {id(error)}
+    try:
+        current = error
+        while len(names) < 5:
+            nxt = _error_attr(current, "__cause__") or _error_attr(current, "__context__")
+            if not isinstance(nxt, BaseException) or id(nxt) in seen:
+                break
+            seen.add(id(nxt))
+            names.append(type(nxt).__name__)
+            current = nxt
+    except Exception:
+        pass
+    return f" (caused by {' <- '.join(names)})" if names else ""
 
 
 def failure_category_of(error: BaseException) -> Optional[str]:
@@ -181,10 +203,12 @@ def plugin_error_of(error: BaseException) -> Optional[PluginErrorMetadata]:
     Retryability is orthogonal to audience -- a throttled request is still the caller's
     quota, so the audience stays ``user``.
 
-    The class picks the DEFAULT reason; an explicit ``failure_category`` still wins, on this
-    branch as on every other. A plugin that declares a category has said something more
-    specific than the class did (a rate limit raised as ``PROVIDER_RATE_LIMITED``), and
-    dropping it here would discard the more precise of the two.
+    The class picks the DEFAULT reason; an explicit ``failure_category`` still wins on this
+    branch. A plugin that declares a category has said something more specific than the class did
+    (a rate limit raised as ``PROVIDER_RATE_LIMITED``), and dropping it here would discard the
+    more precise of the two. The generic fallback (``_content_free_failure``) does not read it: it
+    declares every unclassified failure ``internal`` and terminal whatever the status code or
+    category, and ``failure_category`` still rides its own response field.
     """
     if not isinstance(error, UserError):
         return None
@@ -340,10 +364,26 @@ def _wrap_in_fastapi(
         def _failure_filedata_meta():
             # The failure may BE this validation (a record whose contents do not fit the declared
             # type); revalidating it here would raise a ValidationError that echoes the record.
+            # The records are dropped then, but terminate_current still reaches the controller.
             try:
                 return filedata_meta_model.model_validate(filedata_meta.model_dump())
             except Exception:
+                pass
+            try:
+                return filedata_meta_model(terminate_current=filedata_meta.terminate_current)
+            except Exception:
                 return None
+
+        def _failure_usage():
+            # The failure may BE a usage entry that does not fit UsageData (a str value);
+            # revalidating the whole list here would raise a ValidationError that echoes it.
+            valid: list[UsageData] = []
+            for entry in usage:
+                try:
+                    valid.append(UsageData.model_validate(entry))
+                except Exception:
+                    continue
+            return valid
 
         params = inspect.signature(func).parameters
         if "usage" in params:
@@ -397,7 +437,7 @@ def _wrap_in_fastapi(
                                 )
                             yield (
                                 InvokeResponse(
-                                    usage=usage,
+                                    usage=_failure_usage(),
                                     message_channels=message_channels,
                                     filedata_meta=_failure_filedata_meta(),
                                     status_code=status_code_of(e),
@@ -428,7 +468,7 @@ def _wrap_in_fastapi(
             else:
                 logger.error(f"HTTPException (status_code={exc.status_code}) at {_raised_at(exc)}")
             return InvokeResponse(
-                usage=usage,
+                usage=_failure_usage(),
                 message_channels=message_channels,
                 filedata_meta=_failure_filedata_meta(),
                 status_code=exc.status_code,
@@ -451,7 +491,7 @@ def _wrap_in_fastapi(
                     f"at {_raised_at(exc)}"
                 )
             return InvokeResponse(
-                usage=usage,
+                usage=_failure_usage(),
                 message_channels=message_channels,
                 filedata_meta=_failure_filedata_meta(),
                 status_code=status_code_of(exc),
@@ -473,7 +513,7 @@ def _wrap_in_fastapi(
                     f"failed to invoke plugin: {status_code_text} at {_raised_at(invoke_error)}"
                 )
             return InvokeResponse(
-                usage=usage,
+                usage=_failure_usage(),
                 message_channels=message_channels,
                 filedata_meta=_failure_filedata_meta(),
                 status_code=status_code_of(invoke_error),

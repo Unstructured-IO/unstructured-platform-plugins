@@ -11,7 +11,17 @@
   their log lines now carry only the class, status code and raising frame. A streaming `UnstructuredIngestError` keeps its own `plugin_error` (none for a base error) rather than the generic declaration. A response that fails its own model validation (a record whose contents do not fit the declared type) no longer re-raises the `ValidationError`, which echoed the record, out of the handler: it returns the same content-free failure. A streaming `HTTPException` is treated like any other generic failure. The precheck route is unchanged, logs included: it
   reads the plugin's settings, not a document, and its message is what the user sees. Consumers that
   matched on the old `[Class] <message>` text for a generic invoke failure must read
-  `plugin_error` instead.
+  `plugin_error` instead. A failure response no longer revalidates `usage` (an entry that does not
+  fit `UsageData` is dropped from it, as an invalid record already was) and keeps
+  `terminate_current` when its records are dropped. The log line carries every traceback frame and
+  the class names of the `__cause__`/`__context__` chain.
+
+  Scope: this covers a failure raised inside the guarded invoke. An exception raised while the
+  request is turned into call arguments (`file_data_from_dict`, `map_inputs`) happens before that
+  block and still reaches the pod log through the ASGI default handler. The wire text of an
+  `UnstructuredIngestError` is the plugin's own string, passed through as written; ingest
+  connectors can interpolate third-party exception text into it, so it is not guaranteed to be
+  free of record content.
 
 ## 0.1.2
 

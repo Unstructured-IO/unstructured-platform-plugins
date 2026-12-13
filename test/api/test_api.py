@@ -1,7 +1,6 @@
 import logging
 from pathlib import Path
 from typing import Any, Optional, Union
-from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -787,7 +786,7 @@ def test_invoke_survives_error_whose_str_raises():
     assert "_UnrenderableError" in body["status_code_text"]
 
 
-def test_invoke_survives_error_with_hostile_class_access():
+def test_invoke_survives_error_with_hostile_class_access(caplog):
     class _HostileClassError(Exception):
         status_code = 403
 
@@ -801,13 +800,13 @@ def test_invoke_survives_error_with_hostile_class_access():
 
     client = TestClient(wrap_in_fastapi(func=_raising_func, plugin_id="mock_plugin"))
 
-    # The handler logs the error with exc_info; formatting this exception's
-    # traceback outside the handler would raise, so keep the record out of
-    # the captured-log machinery.
-    with patch.object(logging.getLogger("uvicorn.error"), "error"):
+    # The handler logs the class, the raising frames and a reference, never exc_info, so the
+    # record goes through caplog like any other.
+    with caplog.at_level(logging.DEBUG, logger="uvicorn.error"):
         resp = client.post("/invoke")
 
     assert resp.status_code == 200
+    assert any("_HostileClassError" in r.getMessage() for r in caplog.records)
     body = resp.json()
     assert body["status_code"] == 403
     assert "_HostileClassError" in body["status_code_text"]
