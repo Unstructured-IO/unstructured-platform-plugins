@@ -4,6 +4,8 @@ import inspect
 import json
 import logging
 import re
+import traceback
+import uuid
 from typing import Any, Callable, Optional, Union, get_origin
 
 from fastapi import FastAPI, HTTPException, status
@@ -106,6 +108,63 @@ def _safe_str(value: object) -> str:
         return "<unrenderable error>"
 
 
+def _content_free_failure(error: BaseException) -> tuple[str, PluginErrorMetadata]:
+    """The wire text and declaration for an exception whose message is not ours to publish.
+
+    An arbitrary exception can carry the customer's document (a parser quoting the bytes it
+    choked on, a pydantic ``ValidationError`` echoing ``input_value``), and both
+    ``status_code_text`` and the pod log leave the plugin's trust boundary. Only the class
+    name, a reason code and a reference id go out; the same reference is on the log line so a
+    failure can still be joined to its record.
+
+    ``error_type`` has to be a member of the canonical taxonomy: a consumer reads that as the
+    plugin having sanitized the text and publishes it, otherwise it withholds it. No audience
+    is declared, so the status code still does not decide whose fault this is. Not retryable:
+    terminal is the safe default, and a transient condition has to declare itself.
+    """
+    ref = uuid.uuid4().hex[:12]
+    text = f"[{type(error).__name__}] plugin invocation failed (ref {ref})"
+    return text, PluginErrorMetadata(
+        error_type="internal",
+        error_reason="plugin_invocation_failed",
+        retryable=False,
+    )
+
+
+def _raised_at(error: BaseException) -> str:
+    """Every traceback frame (file, line, function) plus the chain of cause class names.
+
+    The innermost frame of a failure this module sanitizes is usually library code (pydantic,
+    json), so the frames above it are what point at the plugin. Never the message.
+    """
+    try:
+        frames = traceback.extract_tb(_error_attr(error, "__traceback__"))
+        if not frames:
+            return "unknown"
+        where = " <- ".join(f"{f.filename}:{f.lineno} in {f.name}" for f in reversed(frames))
+    except Exception:
+        return "unknown"
+    return f"{where}{_cause_chain(error)}"
+
+
+def _cause_chain(error: BaseException) -> str:
+    """`` caused by A <- B`` for the ``__cause__``/``__context__`` chain, class names only."""
+    names: list[str] = []
+    seen = {id(error)}
+    try:
+        current = error
+        while len(names) < 5:
+            nxt = _error_attr(current, "__cause__") or _error_attr(current, "__context__")
+            if not isinstance(nxt, BaseException) or id(nxt) in seen:
+                break
+            seen.add(id(nxt))
+            names.append(type(nxt).__name__)
+            current = nxt
+    except Exception:
+        pass
+    return f" (caused by {' <- '.join(names)})" if names else ""
+
+
 def failure_category_of(error: BaseException) -> Optional[str]:
     """Return the error's failure_category only when it is a plain string."""
     category = _error_attr(error, "failure_category")
@@ -144,10 +203,12 @@ def plugin_error_of(error: BaseException) -> Optional[PluginErrorMetadata]:
     Retryability is orthogonal to audience -- a throttled request is still the caller's
     quota, so the audience stays ``user``.
 
-    The class picks the DEFAULT reason; an explicit ``failure_category`` still wins, on this
-    branch as on every other. A plugin that declares a category has said something more
-    specific than the class did (a rate limit raised as ``PROVIDER_RATE_LIMITED``), and
-    dropping it here would discard the more precise of the two.
+    The class picks the DEFAULT reason; an explicit ``failure_category`` still wins on this
+    branch. A plugin that declares a category has said something more specific than the class did
+    (a rate limit raised as ``PROVIDER_RATE_LIMITED``), and dropping it here would discard the
+    more precise of the two. The generic fallback (``_content_free_failure``) does not read it: it
+    declares every unclassified failure ``internal`` and terminal whatever the status code or
+    category, and ``failure_category`` still rides its own response field.
     """
     if not isinstance(error, UserError):
         return None
@@ -292,11 +353,38 @@ def _wrap_in_fastapi(
 
     ResponseType = StreamingResponse if inspect.isasyncgenfunction(func) else InvokeResponse
 
-    async def wrap_fn(func: Callable, kwargs: Optional[dict[str, Any]] = None) -> ResponseType:
+    async def wrap_fn(
+        func: Callable, kwargs: Optional[dict[str, Any]] = None, *, precheck: bool = False
+    ) -> ResponseType:
         usage: list[UsageData] = []
         filedata_meta = FileDataMeta()
         message_channels = MessageChannels()
         request_dict = kwargs if kwargs else {}
+
+        def _failure_filedata_meta():
+            # The failure may BE this validation (a record whose contents do not fit the declared
+            # type); revalidating it here would raise a ValidationError that echoes the record.
+            # The records are dropped then, but terminate_current still reaches the controller.
+            try:
+                return filedata_meta_model.model_validate(filedata_meta.model_dump())
+            except Exception:
+                pass
+            try:
+                return filedata_meta_model(terminate_current=filedata_meta.terminate_current)
+            except Exception:
+                return None
+
+        def _failure_usage():
+            # The failure may BE a usage entry that does not fit UsageData (a str value);
+            # revalidating the whole list here would raise a ValidationError that echoes it.
+            valid: list[UsageData] = []
+            for entry in usage:
+                try:
+                    valid.append(UsageData.model_validate(entry))
+                except Exception:
+                    continue
+            return valid
+
         params = inspect.signature(func).parameters
         if "usage" in params:
             request_dict["usage"] = usage
@@ -331,20 +419,31 @@ def _wrap_in_fastapi(
                                     + "\n"
                                 )
                         except Exception as e:
-                            logger.error(
-                                f"Failure streaming response: {_safe_str(e)}", exc_info=True
-                            )
+                            if isinstance(e, UnstructuredIngestError):
+                                # Same plugin-authored text and declaration the non-streaming
+                                # branch publishes; the generic fallback must not be attached to it.
+                                status_code_text = f"[{type(e).__name__}] {_safe_str(e)}"
+                                plugin_error = plugin_error_of(e)
+                                logger.error(
+                                    f"Failure streaming response: {type(e).__name__} "
+                                    f"at {_raised_at(e)}"
+                                )
+                            else:
+                                status_code_text, fallback = _content_free_failure(e)
+                                plugin_error = plugin_error_of(e) or fallback
+                                logger.error(
+                                    f"Failure streaming response: {status_code_text} "
+                                    f"at {_raised_at(e)}"
+                                )
                             yield (
                                 InvokeResponse(
-                                    usage=usage,
+                                    usage=_failure_usage(),
                                     message_channels=message_channels,
-                                    filedata_meta=filedata_meta_model.model_validate(
-                                        filedata_meta.model_dump()
-                                    ),
+                                    filedata_meta=_failure_filedata_meta(),
                                     status_code=status_code_of(e),
-                                    status_code_text=f"[{type(e).__name__}] {_safe_str(e)}",
+                                    status_code_text=status_code_text,
                                     failure_category=failure_category_of(e),
-                                    plugin_error=plugin_error_of(e),
+                                    plugin_error=plugin_error,
                                 ).model_dump_json()
                                 + "\n"
                             )
@@ -361,14 +460,17 @@ def _wrap_in_fastapi(
                     file_data=request_dict.get("file_data", None),
                 )
         except HTTPException as exc:
-            logger.error(
-                f"HTTPException: {_safe_str(exc.detail)} (status_code={exc.status_code})",
-                exc_info=True,
-            )
+            if precheck:
+                logger.error(
+                    f"HTTPException: {_safe_str(exc.detail)} (status_code={exc.status_code})",
+                    exc_info=True,
+                )
+            else:
+                logger.error(f"HTTPException (status_code={exc.status_code}) at {_raised_at(exc)}")
             return InvokeResponse(
-                usage=usage,
+                usage=_failure_usage(),
                 message_channels=message_channels,
-                filedata_meta=filedata_meta_model.model_validate(filedata_meta.model_dump()),
+                filedata_meta=_failure_filedata_meta(),
                 status_code=exc.status_code,
                 status_code_text=exc.detail
                 if isinstance(exc.detail, str)
@@ -377,15 +479,21 @@ def _wrap_in_fastapi(
                 file_data=request_dict.get("file_data", None),
             )
         except UnstructuredIngestError as exc:
-            logger.error(
-                f"UnstructuredIngestError: {_safe_str(exc)} "
-                f"(status_code={_error_attr(exc, 'status_code')})",
-                exc_info=True,
-            )
+            if precheck:
+                logger.error(
+                    f"UnstructuredIngestError: {_safe_str(exc)} "
+                    f"(status_code={_error_attr(exc, 'status_code')})",
+                    exc_info=True,
+                )
+            else:
+                logger.error(
+                    f"{type(exc).__name__} (status_code={_error_attr(exc, 'status_code')}) "
+                    f"at {_raised_at(exc)}"
+                )
             return InvokeResponse(
-                usage=usage,
+                usage=_failure_usage(),
                 message_channels=message_channels,
-                filedata_meta=filedata_meta_model.model_validate(filedata_meta.model_dump()),
+                filedata_meta=_failure_filedata_meta(),
                 status_code=status_code_of(exc),
                 status_code_text=_safe_str(exc),
                 failure_category=failure_category_of(exc),
@@ -393,14 +501,25 @@ def _wrap_in_fastapi(
                 file_data=request_dict.get("file_data", None),
             )
         except Exception as invoke_error:
-            logger.error(f"failed to invoke plugin: {_safe_str(invoke_error)}", exc_info=True)
+            if precheck:
+                # Precheck reads the plugin's own settings, never a document, and its message is
+                # the text the user is shown for a failed connection check.
+                status_code_text = f"[{type(invoke_error).__name__}] {_safe_str(invoke_error)}"
+                plugin_error = None
+                logger.error(f"failed to invoke plugin: {_safe_str(invoke_error)}", exc_info=True)
+            else:
+                status_code_text, plugin_error = _content_free_failure(invoke_error)
+                logger.error(
+                    f"failed to invoke plugin: {status_code_text} at {_raised_at(invoke_error)}"
+                )
             return InvokeResponse(
-                usage=usage,
+                usage=_failure_usage(),
                 message_channels=message_channels,
-                filedata_meta=filedata_meta_model.model_validate(filedata_meta.model_dump()),
+                filedata_meta=_failure_filedata_meta(),
                 status_code=status_code_of(invoke_error),
-                status_code_text=f"[{type(invoke_error).__name__}] {_safe_str(invoke_error)}",
+                status_code_text=status_code_text,
                 failure_category=failure_category_of(invoke_error),
+                plugin_error=plugin_error,
                 file_data=request_dict.get("file_data", None),
             )
 
@@ -478,7 +597,7 @@ def _wrap_in_fastapi(
     @fastapi_app.get("/precheck")
     async def run_precheck() -> InvokePrecheckResponse:
         if precheck_func:
-            fn_response = await wrap_fn(func=precheck_func)
+            fn_response = await wrap_fn(func=precheck_func, precheck=True)
             return InvokePrecheckResponse(
                 status_code=fn_response.status_code,
                 status_code_text=fn_response.status_code_text,

@@ -1,7 +1,6 @@
 import logging
 from pathlib import Path
 from typing import Any, Optional, Union
-from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -169,7 +168,7 @@ def test_exception_with_none_status_code(file_data):
     # Should default to 500 when status_code is None
     assert invoke_response.status_code == 500
     assert "ExceptionWithNoneStatusCode" in invoke_response.status_code_text
-    assert "Test exception with None status_code" in invoke_response.status_code_text
+    assert "Test exception with None status_code" not in invoke_response.status_code_text
 
 
 @pytest.mark.parametrize(
@@ -191,7 +190,7 @@ def test_exception_with_valid_status_code(file_data):
     # Should use the exception's status_code
     assert invoke_response.status_code == 422
     assert "ExceptionWithValidStatusCode" in invoke_response.status_code_text
-    assert "Test exception with valid status_code" in invoke_response.status_code_text
+    assert "Test exception with valid status_code" not in invoke_response.status_code_text
 
 
 @pytest.mark.parametrize(
@@ -213,7 +212,7 @@ def test_exception_without_status_code(file_data):
     # Should default to 500 when no status_code attribute
     assert invoke_response.status_code == 500
     assert "ExceptionWithoutStatusCode" in invoke_response.status_code_text
-    assert "Test exception without status_code" in invoke_response.status_code_text
+    assert "Test exception without status_code" not in invoke_response.status_code_text
 
 
 @pytest.mark.parametrize(
@@ -313,7 +312,7 @@ def test_generic_exception_handling(file_data):
     # Should default to 500 for generic exceptions
     assert invoke_response.status_code == 500
     assert "ValueError" in invoke_response.status_code_text
-    assert "Generic error" in invoke_response.status_code_text
+    assert "Generic error" not in invoke_response.status_code_text
 
 
 @pytest.mark.parametrize(
@@ -335,7 +334,7 @@ def test_async_exception_with_none_status_code(file_data):
     # Should default to 500 when status_code is None
     assert invoke_response.status_code == 500
     assert "ExceptionWithNoneStatusCode" in invoke_response.status_code_text
-    assert "Async test exception with None status_code" in invoke_response.status_code_text
+    assert "Async test exception with None status_code" not in invoke_response.status_code_text
 
 
 def test_streaming_exception_with_none_status_code():
@@ -764,7 +763,7 @@ def test_invoke_sanitizes_raising_error_attributes():
     body = resp.json()
     assert body["status_code"] == 500
     assert body["failure_category"] is None
-    assert "original message" in body["status_code_text"]
+    assert "original message" not in body["status_code_text"]
 
 
 class _UnrenderableError(Exception):
@@ -784,10 +783,10 @@ def test_invoke_survives_error_whose_str_raises():
     assert resp.status_code == 200
     body = resp.json()
     assert body["status_code"] == 403
-    assert "<unrenderable error>" in body["status_code_text"]
+    assert "_UnrenderableError" in body["status_code_text"]
 
 
-def test_invoke_survives_error_with_hostile_class_access():
+def test_invoke_survives_error_with_hostile_class_access(caplog):
     class _HostileClassError(Exception):
         status_code = 403
 
@@ -801,17 +800,17 @@ def test_invoke_survives_error_with_hostile_class_access():
 
     client = TestClient(wrap_in_fastapi(func=_raising_func, plugin_id="mock_plugin"))
 
-    # The handler logs the error with exc_info; formatting this exception's
-    # traceback outside the handler would raise, so keep the record out of
-    # the captured-log machinery.
-    with patch.object(logging.getLogger("uvicorn.error"), "error"):
+    # The handler logs the class, the raising frames and a reference, never exc_info, so the
+    # record goes through caplog like any other.
+    with caplog.at_level(logging.DEBUG, logger="uvicorn.error"):
         resp = client.post("/invoke")
 
     assert resp.status_code == 200
+    assert any("_HostileClassError" in r.getMessage() for r in caplog.records)
     body = resp.json()
     assert body["status_code"] == 403
     assert "_HostileClassError" in body["status_code_text"]
-    assert "original message" in body["status_code_text"]
+    assert "original message" not in body["status_code_text"]
 
 
 def test_precheck_survives_error_whose_str_raises():
